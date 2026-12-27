@@ -51,7 +51,16 @@ is deliberately boring.
   orders.
 - Journal-before-send plus restart reconciliation against
   `GET /v1/orders`; close sells exactly the held quantity (partial
-  fills included) and reconciles positions until flat.
+  fills included) and reconciles positions until flat. Journal
+  verification is fail-closed: a journaled perp order blocks flat,
+  a fresh close, and the next session's open until the venue
+  authoritatively confirms it terminal for that exact
+  `client_order_id` — a POST timeout, an accepted/pending response,
+  or an HTTP error absent from the venue list is unknown state
+  (HOLD, exit 6), never rewritten as known-safe, even with zero
+  positions. A corrupt journal or a list response without a valid,
+  complete `items` array is likewise a HOLD, never read as
+  empty/reset.
 - The venue has no cancel/reduce-only, so a fresh close/emergency
   sell is never sent while an earlier order for that symbol is
   pending, partial, unknown, or unreconciled after a timeout: the

@@ -7,7 +7,9 @@ import {
   BASKET, SESSIONS, planOrders, planCloseOrders, tag,
   legsWithinCap, planEmergencyClose, windowBlockReason, MAX_LEG_NOTIONAL_USD,
   signedQty, assessFlat, closeBlockers, activePerpOrders,
-  existingExposureUsd, sessionArgError,
+  existingExposureUsd, sessionArgError, journalBlockers,
+  reconcileJournal, classifyPostResponse, parseListResponse,
+  parseJournalState,
 } from './strategy.mjs';
 import { acquireLock } from './runner.mjs';
 
@@ -155,5 +157,113 @@ assert.equal(acquireLock(lockPath).ok, true);
 writeFileSync(lockPath, JSON.stringify({ pid: 999999, started_at: new Date().toISOString() }));
 assert.equal(acquireLock(lockPath).ok, true); // dead pid: stale broken
 
+// --- Fail-closed journal flat verification (final3 audit) ---
+// Mock flow helper mirroring bot.mjs: journal-before-send, classify
+// the POST outcome, reconcile against the venue list, then decide
+// flat/HOLD exactly as assessFlat + journalBlockers do.
+function mockSend(journal, order, postOutcome) {
+  journal[order.client_order_id] = { status: 'sent_unknown', order };
+  if (postOutcome === 'timeout') return journal; // no response at all
+  const cls = classifyPostResponse(postOutcome.status, postOutcome.body, order.client_order_id);
+  const entry = journal[order.client_order_id];
+  if (cls.kind === 'terminal_confirmed') {
+    entry.status = cls.venue_status;
+    entry.venue_terminal = { status: cls.venue_status, filled_qty: cls.filled_qty };
+  } else if (cls.kind === 'nonterminal_known') {
+    entry.status = cls.venue_status;
+  } else if (cls.kind === 'ambiguous_unknown') {
+    entry.status = 'sent_unknown'; entry.last_http = cls.status; entry.last_code = cls.code;
+  }
+  return journal;
+}
+const sellOrder = {
+  client_order_id: 'mf1.abcd1234.4', symbol: BTC, side: 'sell', qty: '0.03',
+};
+
+// POST timeout, venue list empty, positions zero: NOT flat, HOLD.
+// (The exact final3 blocker: sent_unknown could fill later.)
+let j = mockSend({}, sellOrder, 'timeout');
+assert.equal(assessFlat([], [bindOrder], j).flat, false);
+assert.equal(journalBlockers(j, [bindOrder]).length, 1);
+assert.equal(closeBlockers(BTC, [bindOrder], j).length, 1);
+
+// POST accepted (non-terminal) but absent from venue list: still
+// blocking flat/close/next open, whatever the journal status says.
+j = mockSend({}, sellOrder, {
+  status: 201, body: { order: { client_order_id: sellOrder.client_order_id, status: 'accepted', filled_qty: '0' } },
+});
+assert.equal(j[sellOrder.client_order_id].status, 'accepted');
+assert.equal(assessFlat([], [bindOrder], j).flat, false);
+assert.equal(journalBlockers(j, []).length, 1);
+assert.equal(closeBlockers(BTC, [], j).length, 1);
+// Accepted and present-but-pending in venue list: still blocking.
+assert.equal(journalBlockers(j, [pendingSell]).length, 1);
+assert.equal(assessFlat([], [bindOrder, pendingSell], j).flat, false);
+
+// HTTP 5xx / bare error code: ambiguous, journal stays sent_unknown
+// (never http_500/known-safe), blocks until venue confirms terminal.
+for (const outcome of [
+  { status: 500, body: { code: 'internal' } },
+  { status: 502, body: { raw: 'bad gateway' } },
+  { status: 400, body: { code: 'validation' } },
+  { status: 200, body: { code: 'weird' } },
+]) {
+  j = mockSend({}, sellOrder, outcome);
+  assert.equal(j[sellOrder.client_order_id].status, 'sent_unknown');
+  assert.equal(assessFlat([], [bindOrder], j).flat, false);
+  assert.equal(journalBlockers(j, [bindOrder]).length, 1);
+}
+assert.equal(classifyPostResponse(503, {}, sellOrder.client_order_id).kind, 'retry');
+assert.equal(classifyPostResponse(429, {}, sellOrder.client_order_id).kind, 'retry');
+
+// Delayed appearance: order shows up later pending (still blocking),
+// then terminal filled in the venue list (clears, flat verified).
+j = mockSend({}, sellOrder, 'timeout');
+assert.equal(reconcileJournal(j, [bindOrder]).length, 1);
+assert.equal(reconcileJournal(j, [bindOrder, pendingSell]).length, 1);
+assert.equal(j[sellOrder.client_order_id].status, 'pending');
+assert.equal(reconcileJournal(j, [bindOrder, filledSell]).length, 0);
+assert.equal(assessFlat([], [bindOrder, filledSell], j).flat, true);
+// Recorded venue_terminal snapshot survives a later list that omits
+// the old order; without that snapshot the same omission blocks.
+assert.equal(assessFlat([], [bindOrder], j).flat, true);
+const jNoSnap = { [sellOrder.client_order_id]: { status: 'filled', order: sellOrder } };
+assert.equal(assessFlat([], [bindOrder], jNoSnap).flat, false);
+
+// Terminal POST response is authoritative confirmation on its own.
+j = mockSend({}, sellOrder, {
+  status: 201, body: { order: { client_order_id: sellOrder.client_order_id, status: 'filled', filled_qty: '0.03' } },
+});
+assert.equal(assessFlat([], [bindOrder], j).flat, true);
+
+// Next-session open exclusion: old journal blocker blocks, planned
+// same-session ids can be excluded for same-id retry reconciliation.
+j = mockSend({}, sellOrder, 'timeout');
+assert.equal(journalBlockers(j, [], { excludeIds: ['mf1.abcd1234.7'] }).length, 1);
+assert.equal(journalBlockers(j, [], { excludeIds: [sellOrder.client_order_id] }).length, 0);
+
+// Venue list validation: no items array / invalid items / incomplete
+// pagination / non-200 all throw (HOLD), never read as empty.
+assert.deepEqual(parseListResponse(200, { items: [] }, 'orders'), []);
+assert.throws(() => parseListResponse(200, {}, 'orders'));
+assert.throws(() => parseListResponse(200, { items: 'nope' }, 'orders'));
+assert.throws(() => parseListResponse(200, { items: [null] }, 'orders'));
+assert.throws(() => parseListResponse(200, null, 'orders'));
+assert.throws(() => parseListResponse(500, { items: [] }, 'orders'));
+assert.throws(() => parseListResponse(200, { items: [], has_more: true }, 'orders'));
+assert.throws(() => parseListResponse(200, { items: [], next_cursor: 'abc' }, 'orders'));
+assert.throws(() => parseListResponse(200, { items: [bindOrder], total: 5 }, 'orders'));
+assert.equal(parseListResponse(200, { items: [bindOrder], total: 1 }, 'orders').length, 1);
+
+// Corrupt journal: throws (HOLD), never silently reset to empty.
+assert.throws(() => parseJournalState('{not json'));
+assert.throws(() => parseJournalState('[]'));
+assert.throws(() => parseJournalState('{}'));
+assert.throws(() => parseJournalState('{"journal":[]}'));
+assert.throws(() => parseJournalState('{"journal":{"x":{"status":"sent_unknown"}}}'));
+assert.deepEqual(parseJournalState('{"journal":{}}'), { journal: {} });
+assert.equal(parseJournalState(JSON.stringify({ journal: j })).journal[sellOrder.client_order_id].status, 'sent_unknown');
+
 console.log('all tests passed: tagging, 36 planned orders, perp-only, close=held, caps, emergency close, windows,');
-console.log('  mock: delayed/partial fill blockers, short-not-flat, timeout journal, cap restart, session date, lock overlap/stale');
+console.log('  mock: delayed/partial fill blockers, short-not-flat, timeout journal, cap restart, session date, lock overlap/stale,');
+console.log('  fail-closed journal: timeout/accepted/5xx absent-from-list blocks flat, delayed terminal clears, list/journal validation HOLD');

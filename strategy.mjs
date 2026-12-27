@@ -111,10 +111,145 @@ export function isTerminalOrder(o) {
 export function activePerpOrders(orders) {
   return (orders || []).filter((o) => isPerpOrder(o) && !isBindOrder(o) && !isTerminalOrder(o));
 }
+// --- Journal reconciliation, fail-closed ---
+// A journaled perp order is ONLY cleared by authoritative venue
+// confirmation of a terminal state for that exact client_order_id:
+// either the venue order list currently shows it terminal, or a
+// terminal venue snapshot was recorded in the journal when observed
+// (venue_terminal). Everything else blocks flat, a fresh close, and
+// the next session's open: sent_unknown (POST timeout), accepted /
+// pending / partially_filled, an HTTP error code, a venue order that
+// is present but non-terminal, and a journaled order the venue list
+// does not show at all (it may appear and fill later). An ambiguous
+// outcome is never rewritten into a "known safe" status.
+// Normalize a terminal venue order to a terminal status word (an
+// order can be terminal by remaining qty <= 0 while its status still
+// reads partially_filled).
+export function terminalStatusOf(order) {
+  const s = String(order?.status ?? '').toLowerCase();
+  return TERMINAL_STATUSES.has(s) ? s : 'filled';
+}
+export function journalEntryConfirmedTerminal(id, entry, orders) {
+  if (entry?.venue_terminal && TERMINAL_STATUSES.has(
+    String(entry.venue_terminal.status ?? '').toLowerCase())) return true;
+  const venue = (orders || []).find((o) => o.client_order_id === id);
+  return !!venue && isTerminalOrder(venue);
+}
+export function journalBlockers(journal = {}, orders = [], { symbol = null, excludeIds = [] } = {}) {
+  const exclude = new Set(excludeIds);
+  const blockers = [];
+  for (const [id, entry] of Object.entries(journal || {})) {
+    if (exclude.has(id)) continue;
+    const sym = entry?.order?.symbol;
+    if (!isPerpOrder({ symbol: sym })) continue; // bind/spot not journaled here
+    if (symbol && sym !== symbol) continue;
+    if (journalEntryConfirmedTerminal(id, entry, orders)) continue;
+    const venue = (orders || []).find((o) => o.client_order_id === id);
+    blockers.push({
+      client_order_id: id,
+      symbol: sym,
+      status: entry?.status ?? 'unknown',
+      venue_status: venue ? (venue.status ?? 'unknown') : null, // null = not in venue list
+      reason: venue ? 'venue order non-terminal' : 'journaled order absent from venue list',
+    });
+  }
+  return blockers;
+}
+// Fold a venue order list into the journal: record terminal snapshots
+// (authoritative confirmation that survives later list truncation),
+// mirror non-terminal venue statuses, and NEVER clear an entry the
+// venue does not show. Returns the remaining blockers.
+export function reconcileJournal(journal = {}, orders = [], now = new Date()) {
+  const byId = new Map((orders || []).map((o) => [o.client_order_id, o]));
+  for (const [id, entry] of Object.entries(journal || {})) {
+    const venue = byId.get(id);
+    if (!venue) continue; // absent: stays exactly as journaled, still blocking
+    entry.status = venue.status || entry.status || 'known';
+    entry.filled_qty = venue.filled_qty ?? entry.filled_qty ?? null;
+    if (isTerminalOrder(venue)) {
+      entry.venue_terminal = {
+        status: terminalStatusOf(venue),
+        filled_qty: venue.filled_qty ?? null,
+        confirmed_at: now.toISOString(),
+      };
+    }
+  }
+  return journalBlockers(journal, orders);
+}
+// Classify a POST /v1/orders response. Only a venue order object with
+// a terminal status is authoritative confirmation. Accepted/pending
+// is known-but-non-terminal (still blocking until the venue list
+// shows it terminal). Anything else (5xx, bare error code, malformed
+// body) is ambiguous: the journal entry must stay sent_unknown.
+export function classifyPostResponse(status, body, clientOrderId) {
+  if (status === 429 || status === 503) return { kind: 'retry', status };
+  const order = body?.order;
+  const idOk = order && (order.client_order_id == null
+    || order.client_order_id === clientOrderId);
+  if (status >= 200 && status < 300 && idOk && typeof order.status === 'string') {
+    if (isTerminalOrder(order)) {
+      return { kind: 'terminal_confirmed', status, venue_status: order.status, filled_qty: order.filled_qty ?? null };
+    }
+    return { kind: 'nonterminal_known', status, venue_status: order.status, filled_qty: order.filled_qty ?? null };
+  }
+  return {
+    kind: 'ambiguous_unknown', status,
+    code: body?.code ?? null,
+    retryable: status >= 500, // same-id retry is idempotent; 4xx will not change
+  };
+}
+// Validate a venue list response fail-closed: HTTP 200 alone is not
+// proof of an empty list. Missing/non-array items, malformed items,
+// or pagination metadata saying more pages exist all throw, so the
+// caller HOLDs instead of treating unknown as empty.
+export function parseListResponse(status, body, what = 'list') {
+  if (status !== 200) throw new Error(`${what} HTTP ${status}`);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error(`${what} response is not an object`);
+  }
+  if (!Array.isArray(body.items)) throw new Error(`${what} response has no items array`);
+  const more = body.has_more === true
+    || (body.next_cursor != null && body.next_cursor !== '')
+    || (body.next != null && body.next !== '')
+    || (Number.isFinite(Number(body.total)) && Number(body.total) > body.items.length)
+    || (Number.isFinite(Number(body.total_count)) && Number(body.total_count) > body.items.length);
+  if (more) throw new Error(`${what} pagination incomplete (${body.items.length} items, more pages indicated)`);
+  for (const item of body.items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`${what} item is not an object`);
+    }
+  }
+  return body.items;
+}
+// Parse + validate the on-disk journal state fail-closed: a corrupt
+// or malformed journal throws (caller HOLDs), it is never silently
+// reset to empty, which would erase unreconciled sends.
+export function parseJournalState(text) {
+  let state;
+  try { state = JSON.parse(text); } catch { throw new Error('journal state is not valid JSON'); }
+  if (!state || typeof state !== 'object' || Array.isArray(state)) {
+    throw new Error('journal state is not an object');
+  }
+  if (!state.journal || typeof state.journal !== 'object' || Array.isArray(state.journal)) {
+    throw new Error('journal state has no journal object');
+  }
+  for (const [id, entry] of Object.entries(state.journal)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+      || !entry.order || typeof entry.order !== 'object'
+      || typeof entry.order.symbol !== 'string'
+      || typeof entry.status !== 'string') {
+      throw new Error(`journal entry ${id} is malformed`);
+    }
+  }
+  return state;
+}
+
 // Flat means: every position signed qty is exactly zero AND no perp
-// order can still fill later. The official resting bind order (mf1:
-// nonce, spot, never fills) is tracked separately, not a flat blocker.
-export function assessFlat(positions, orders) {
+// order can still fill later AND no journaled perp order is without
+// authoritative venue terminal confirmation. The official resting
+// bind order (mf1: nonce, spot, never fills) is tracked separately,
+// not a flat blocker.
+export function assessFlat(positions, orders, journal = {}) {
   const nonzero = [];
   for (const p of positions || []) {
     const q = signedQty(p);
@@ -122,21 +257,26 @@ export function assessFlat(positions, orders) {
   }
   const active = activePerpOrders(orders);
   const bind = (orders || []).filter(isBindOrder);
-  return { flat: nonzero.length === 0 && active.length === 0, nonzero, active, bind };
+  const journalPending = journalBlockers(journal, orders);
+  return {
+    flat: nonzero.length === 0 && active.length === 0 && journalPending.length === 0,
+    nonzero, active, bind, journalPending,
+  };
 }
 // A new close/emergency sell for a symbol is only safe when no perp
 // order for that symbol is pending/partial/unknown and no journaled
-// send is unreconciled with the venue.
+// send for that symbol lacks venue terminal confirmation (whatever
+// status the journal recorded: sent_unknown, accepted, pending, or
+// an HTTP error).
 export function closeBlockers(symbol, orders, journal = {}) {
-  const blockers = activePerpOrders(orders).filter((o) => o.symbol === symbol);
-  const venueIds = new Set((orders || []).map((o) => o.client_order_id));
-  for (const [id, entry] of Object.entries(journal || {})) {
-    if (entry?.status === 'sent_unknown' && !venueIds.has(id)
-      && entry?.order?.symbol === symbol) {
-      blockers.push({ client_order_id: id, symbol, status: 'sent_unknown' });
-    }
+  const byId = new Map();
+  for (const o of activePerpOrders(orders).filter((x) => x.symbol === symbol)) {
+    byId.set(o.client_order_id, o);
   }
-  return blockers;
+  for (const b of journalBlockers(journal, orders, { symbol })) {
+    if (!byId.has(b.client_order_id)) byId.set(b.client_order_id, b);
+  }
+  return [...byId.values()];
 }
 // Existing exposure (positions + still-fillable orders) at live mids,
 // so a restart cannot stack a fresh basket on top of an old one.
