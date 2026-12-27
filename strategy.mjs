@@ -74,13 +74,95 @@ export function planOrders(phase, commit8, sessionDate) {
   }));
 }
 
+// Signed position qty per venue schema: qty may already be signed, or
+// side may carry direction ('short'/'sell' with positive qty = short).
+// A negative result is a short and is NEVER flat.
+export function signedQty(p) {
+  const q = Number(p?.qty);
+  if (!Number.isFinite(q)) return NaN;
+  const side = String(p?.side ?? p?.direction ?? '').toLowerCase();
+  if ((side === 'short' || side === 'sell') && q > 0) return -q;
+  return q;
+}
+
+export function isBindOrder(o) {
+  return typeof o?.client_order_id === 'string' && o.client_order_id.startsWith('mf1:');
+}
+export function isPerpOrder(o) {
+  return typeof o?.symbol === 'string' && o.symbol.endsWith('-PERP.HYPERLIQUID');
+}
+const TERMINAL_STATUSES = new Set([
+  'filled', 'cancelled', 'canceled', 'rejected', 'expired', 'failed', 'closed',
+]);
+export function orderRemaining(o) {
+  const qty = Number(o?.qty);
+  const filled = Number(o?.filled_qty ?? 0);
+  if (!Number.isFinite(qty)) return NaN;
+  return qty - (Number.isFinite(filled) ? filled : 0);
+}
+// Unknown/non-terminal status is treated as still able to fill: the
+// venue has no cancel or reduce-only, so a fresh opposite order sent
+// while one is pending could overshoot into a short.
+export function isTerminalOrder(o) {
+  if (TERMINAL_STATUSES.has(String(o?.status ?? '').toLowerCase())) return true;
+  const rem = orderRemaining(o);
+  return Number.isFinite(rem) && rem <= 0;
+}
+export function activePerpOrders(orders) {
+  return (orders || []).filter((o) => isPerpOrder(o) && !isBindOrder(o) && !isTerminalOrder(o));
+}
+// Flat means: every position signed qty is exactly zero AND no perp
+// order can still fill later. The official resting bind order (mf1:
+// nonce, spot, never fills) is tracked separately, not a flat blocker.
+export function assessFlat(positions, orders) {
+  const nonzero = [];
+  for (const p of positions || []) {
+    const q = signedQty(p);
+    if (!Number.isFinite(q) || q !== 0) nonzero.push({ symbol: p.symbol, qty: p.qty, signed: q });
+  }
+  const active = activePerpOrders(orders);
+  const bind = (orders || []).filter(isBindOrder);
+  return { flat: nonzero.length === 0 && active.length === 0, nonzero, active, bind };
+}
+// A new close/emergency sell for a symbol is only safe when no perp
+// order for that symbol is pending/partial/unknown and no journaled
+// send is unreconciled with the venue.
+export function closeBlockers(symbol, orders, journal = {}) {
+  const blockers = activePerpOrders(orders).filter((o) => o.symbol === symbol);
+  const venueIds = new Set((orders || []).map((o) => o.client_order_id));
+  for (const [id, entry] of Object.entries(journal || {})) {
+    if (entry?.status === 'sent_unknown' && !venueIds.has(id)
+      && entry?.order?.symbol === symbol) {
+      blockers.push({ client_order_id: id, symbol, status: 'sent_unknown' });
+    }
+  }
+  return blockers;
+}
+// Existing exposure (positions + still-fillable orders) at live mids,
+// so a restart cannot stack a fresh basket on top of an old one.
+export function existingExposureUsd(positions, orders, prices) {
+  let total = 0;
+  const bySymbol = {};
+  const add = (symbol, qty) => {
+    const mid = Number(prices?.[symbol]);
+    if (!Number.isFinite(mid) || mid <= 0 || !Number.isFinite(qty)) return;
+    const usd = Math.abs(qty) * mid;
+    total += usd;
+    bySymbol[symbol] = (bySymbol[symbol] || 0) + usd;
+  };
+  for (const p of positions || []) add(p.symbol, signedQty(p));
+  for (const o of activePerpOrders(orders)) add(o.symbol, orderRemaining(o));
+  return { total, bySymbol };
+}
+
 // Close orders must sell exactly what is held (partial fills included),
-// never the planned qty blindly. positions: [{symbol, qty}] from venue.
+// never the planned qty blindly. Only long (signed qty > 0) legs are
+// sold; a short leg is a HOLD/manual-review state for the caller.
 export function planCloseOrders(commit8, sessionDate, positions) {
   const held = new Map();
   for (const p of positions || []) {
-    const q = Number(p.qty);
-    if (Number.isFinite(q) && q > 0) held.set(p.symbol, String(p.qty));
+    const q = signedQty(p);
+    if (Number.isFinite(q) && q > 0) held.set(p.symbol, String(Math.abs(Number(p.qty))));
   }
   return planOrders('close', commit8, sessionDate)
     .filter((o) => held.has(o.symbol))
@@ -90,13 +172,14 @@ export function planCloseOrders(commit8, sessionDate, positions) {
 // Per-leg notional cap using live mids: returns the legs allowed to
 // open. A leg with no price or notional above the cap is skipped,
 // never resized upward.
-export function legsWithinCap(prices) {
+export function legsWithinCap(prices, existing = { total: 0, bySymbol: {} }) {
   const allowed = [];
-  let total = 0;
+  let total = Number(existing?.total) || 0; // restart: old exposure counts
   for (const leg of BASKET) {
     const mid = Number(prices?.[leg.symbol]);
     const notional = mid * Number(leg.qty);
-    if (!Number.isFinite(mid) || mid <= 0 || notional > MAX_LEG_NOTIONAL_USD) continue;
+    const legExisting = Number(existing?.bySymbol?.[leg.symbol]) || 0;
+    if (!Number.isFinite(mid) || mid <= 0 || legExisting + notional > MAX_LEG_NOTIONAL_USD) continue;
     if (total + notional > MAX_TOTAL_NOTIONAL_USD) continue; // total cap
     total += notional;
     allowed.push(leg.symbol);
@@ -104,17 +187,17 @@ export function legsWithinCap(prices) {
   return allowed;
 }
 
-// Emergency flatten: if the planned close left a position held (reject /
-// partial / pending), retry with fresh tagged ids (n >= 101) selling
-// exactly the held qty, so the close can never overshoot into a short
-// (reduce-only by construction; the official starter exposes no
-// reduce_only flag or cancel endpoint).
+// Emergency flatten: ONLY after every earlier order for the symbol is
+// terminal (caller enforces via closeBlockers + wait-for-terminal; a
+// fresh sell while an old sell is pending/partial could fill twice and
+// open a short, and the venue has no cancel/reduce-only). Fresh tagged
+// ids (n >= 101) sell exactly the long held qty; shorts are never sold.
 export function planEmergencyClose(commit8, sessionDate, positions, round = 1) {
   const i = sessionIndex(sessionDate);
   const held = new Map();
   for (const p of positions || []) {
-    const q = Number(p.qty);
-    if (Number.isFinite(q) && q > 0) held.set(p.symbol, String(p.qty));
+    const q = signedQty(p);
+    if (Number.isFinite(q) && q > 0) held.set(p.symbol, String(Math.abs(Number(p.qty))));
   }
   return BASKET.filter((leg) => held.has(leg.symbol)).map((leg, j) => ({
     client_order_id: tag(commit8, 100 + round * 100 + i * 3 + j + 1),
@@ -148,4 +231,13 @@ export function windowBlockReason(phase, now = new Date()) {
     return `close window is 14:00-23:00 UTC, now ${date} minute ${minutes} UTC`;
   }
   return null;
+}
+
+// Live --session must be today's UTC date: a stale/wrong session arg
+// from cron must never trade a different day's plan.
+export function sessionArgError(sessionArg, now = new Date()) {
+  if (!sessionArg) return null;
+  const today = utcParts(now).date;
+  return sessionArg === today ? null
+    : `--session ${sessionArg} != today ${today} UTC`;
 }

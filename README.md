@@ -52,6 +52,18 @@ is deliberately boring.
 - Journal-before-send plus restart reconciliation against
   `GET /v1/orders`; close sells exactly the held quantity (partial
   fills included) and reconciles positions until flat.
+- The venue has no cancel/reduce-only, so a fresh close/emergency
+  sell is never sent while an earlier order for that symbol is
+  pending, partial, unknown, or unreconciled after a timeout: the
+  bot waits for a terminal status, then holds for manual review
+  (exit 6) instead of risking a double fill into a short. Flat means
+  every position's signed quantity is zero (a short is not flat) and
+  no perp order can still fill; the resting bind order is tracked
+  separately.
+- Single-runner lockfile (overlapping cron exits 5), live
+  `--session` must be today's UTC date, request timeouts plus a
+  hard run cutoff, and open caps count existing position/order
+  exposure after a restart.
 - Live runs are blocked outside the planned UTC windows.
 - The API key is read from the environment or a local file outside
   the repo and is never committed. The sandbox entrypoint
