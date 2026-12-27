@@ -1,4 +1,11 @@
-"""Entrypoint required by the bounty brief: copy PREDICTED.json to /output."""
+"""
+Sandbox entrypoint for this perps entry.
+
+Its sole job is to place the bind receipt, PREDICTED.json, into /output
+so the evaluator can read which account this submission belongs to.
+The trading bot itself runs on our own infrastructure outside this
+sandbox; nothing here opens positions, signs orders, or moves funds.
+"""
 import os
 import shutil
 import sys
