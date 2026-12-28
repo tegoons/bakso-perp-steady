@@ -251,7 +251,12 @@ assert.throws(() => parseListResponse(200, { items: [null] }, 'orders'));
 assert.throws(() => parseListResponse(200, null, 'orders'));
 assert.throws(() => parseListResponse(500, { items: [] }, 'orders'));
 assert.throws(() => parseListResponse(200, { items: [], has_more: true }, 'orders'));
+assert.throws(() => parseListResponse(200, { items: [], has_more: true, next_cursor: 1 }, 'orders'));
 assert.throws(() => parseListResponse(200, { items: [], next_cursor: 'abc' }, 'orders'));
+// Live venue shape 28 Dec 2026: has_more=false is authoritative complete
+// even with next_cursor echoing the count; total still guards.
+assert.equal(parseListResponse(200, { items: [bindOrder], has_more: false, next_cursor: 1 }, 'orders').length, 1);
+assert.throws(() => parseListResponse(200, { items: [bindOrder], has_more: false, next_cursor: 1, total: 5 }, 'orders'));
 assert.throws(() => parseListResponse(200, { items: [bindOrder], total: 5 }, 'orders'));
 assert.equal(parseListResponse(200, { items: [bindOrder], total: 1 }, 'orders').length, 1);
 

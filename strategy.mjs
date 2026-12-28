@@ -208,9 +208,13 @@ export function parseListResponse(status, body, what = 'list') {
     throw new Error(`${what} response is not an object`);
   }
   if (!Array.isArray(body.items)) throw new Error(`${what} response has no items array`);
+  // Venue semantics (observed live 28 Dec 2026): has_more=false is
+  // authoritative for a complete list even when next_cursor is still
+  // present (it echoes the item count). Only when has_more is not
+  // explicitly false do cursor/next fields indicate more pages.
   const more = body.has_more === true
-    || (body.next_cursor != null && body.next_cursor !== '')
-    || (body.next != null && body.next !== '')
+    || (body.has_more !== false && body.next_cursor != null && body.next_cursor !== '')
+    || (body.has_more !== false && body.next != null && body.next !== '')
     || (Number.isFinite(Number(body.total)) && Number(body.total) > body.items.length)
     || (Number.isFinite(Number(body.total_count)) && Number(body.total_count) > body.items.length);
   if (more) throw new Error(`${what} pagination incomplete (${body.items.length} items, more pages indicated)`);
